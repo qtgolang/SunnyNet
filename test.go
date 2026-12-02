@@ -100,7 +100,7 @@ func Test() {
 	//设置回调地址
 
 	Sunny.SetGoCallback(HttpCallback, TcpCallback, WSCallback, UdpCallback)
-	Port := 2025
+	Port := 2026
 	Sunny.SetPort(Port).Start()
 	//fmt.Println(Sunny.OpenDrive(2))
 	//Sunny.ProcessALLName(true, false)
@@ -115,7 +115,7 @@ func Test() {
 	//Sunny.ProcessALLName(true, false)
 	//fmt.Println("驱动已加载")
 	//}
-	fmt.Println(Sunny.SetIEProxy())
+	//fmt.Println(Sunny.SetIEProxy())
 	Sunny.Port()
 	err := Sunny.Error
 	if err != nil {

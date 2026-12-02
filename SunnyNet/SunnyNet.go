@@ -3,7 +3,7 @@ package SunnyNet
 import (
 	"bufio"
 	"bytes"
-	"crypto/rsa"
+	"crypto"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -264,41 +264,55 @@ func GetSocket5User(TheologyId int) string {
 
 // AuthMethod S5代理鉴权
 func (s *proxyRequest) AuthMethod() (bool, string) {
+	// 任何失败都必须回复 0x01 0x01 并立即刷出，否则调用方直接 return 会把
+	// 缓冲区里的应答丢掉，客户端只能等到超时。
+	authFail := func() (bool, string) {
+		_ = s.RwObj.WriteByte(0x01)
+		_ = s.RwObj.WriteByte(0x01)
+		_ = s.RwObj.Flush()
+		return false, public.NULL
+	}
+
 	av, err := s.RwObj.ReadByte()
 	if err != nil || av != 1 {
 		//fmt.Println(ID, "Socks5 auth version invalid")
-		return false, public.NULL
+		return authFail()
 	}
 
+	// ULEN/PLEN 按 RFC1929 是 1~255，但实际有客户端会发送 0 长度账号或密码，
+	// 例如 x/net/proxy 在账号/密码为空字符串时就发送 ULEN=0 / PLEN=0。
 	uLen, err := s.RwObj.ReadByte()
-	if err != nil || uLen <= 0 || uLen > 255 {
+	if err != nil {
 		//fmt.Println(ID, "Socks5 auth user length invalid")
-		return false, public.NULL
+		return authFail()
 	}
 
-	uBuf := make([]byte, uLen)
-	nr, err := s.RwObj.Read(uBuf)
-	if err != nil || nr != int(uLen) {
-		//fmt.Println(ID, "Socks5 auth user error", nr)
-		return false, public.NULL
+	user := public.NULL
+	if uLen > 0 {
+		uBuf := make([]byte, uLen)
+		if _, err = io.ReadFull(s.RwObj, uBuf); err != nil {
+			//fmt.Println(ID, "Socks5 auth user error", err)
+			return authFail()
+		}
+		user = string(uBuf)
 	}
-
-	user := string(uBuf)
 
 	pLen, err := s.RwObj.ReadByte()
-	if err != nil || pLen <= 0 || pLen > 255 {
+	if err != nil {
 		//fmt.Println(ID, "Socks5 auth passwd length invalid", pLen)
-		return false, public.NULL
+		return authFail()
 	}
 
-	pBuf := make([]byte, pLen)
-	nr, err = s.RwObj.Read(pBuf)
-	if err != nil || nr != int(pLen) {
-		//fmt.Println(ID, "Socks5 auth passwd error", pLen, nr)
-		return false, public.NULL
+	passwd := public.NULL
+	if pLen > 0 {
+		pBuf := make([]byte, pLen)
+		if _, err = io.ReadFull(s.RwObj, pBuf); err != nil {
+			//fmt.Println(ID, "Socks5 auth passwd error", err)
+			return authFail()
+		}
+		passwd = string(pBuf)
 	}
 
-	passwd := string(pBuf)
 	if s.Global.socket5VerifyUser {
 		if len(user) > 0 && len(passwd) > 0 {
 			s.Global.socket5VerifyUserLock.Lock()
@@ -311,18 +325,14 @@ func (s *proxyRequest) AuthMethod() (bool, string) {
 			}
 			s.Global.socket5VerifyUserLock.Unlock()
 		}
-	} else {
-		if len(user) > -1 || len(passwd) > -1 {
-			//fmt.Println(1, user, passwd)
-			_ = s.RwObj.WriteByte(0x01)
-			_ = s.RwObj.WriteByte(0x00)
-			return true, passwd
-		}
+		return authFail()
 	}
 
+	// 未开启账号密码校验：任意账号密码（含空账号密码）都通过
+	//fmt.Println(1, user, passwd)
 	_ = s.RwObj.WriteByte(0x01)
-	_ = s.RwObj.WriteByte(0x01)
-	return false, public.NULL
+	_ = s.RwObj.WriteByte(0x00)
+	return true, passwd
 }
 
 // Socks5ProxyVerification S5代理验证
@@ -1230,6 +1240,16 @@ func (s *proxyRequest) https() {
 					s.Request.URL, _ = url.Parse(public.HttpsRequestPrefix + strings.ReplaceAll(s.Target.Host, public.Space, public.NULL))
 					s.Request.Host = strings.ReplaceAll(s.Target.Host, public.Space, public.NULL)
 					ess := err.Error()
+					// 从握手现场读取选中的证书，客户端拒绝证书后也可获取，不读取客户端身份证书。
+					certificate, certificateErr := tlsConn.HandshakeCertificate()
+					if certificateErr != nil {
+						err = fmt.Errorf("%w [handshake certificate parse error: %v; SNI=%q]", err, certificateErr, serverName)
+					} else if certificate == nil {
+						err = fmt.Errorf("%w [handshake certificate=not selected; SNI=%q]", err, serverName)
+					} else {
+						err = fmt.Errorf("%w [handshake certificate CN=%q issuer=%q SNI=%q]",
+							err, certificate.Subject.CommonName, certificate.Issuer.String(), serverName)
+					}
 					if strings.Index(ess, "unknown certificate") != -1 ||
 						strings.Index(ess, "An existing connection was forcibly closed by the remote host") != -1 ||
 						strings.Index(ess, "An established connection was aborted by the software in your host machine") != -1 ||
@@ -1237,7 +1257,7 @@ func (s *proxyRequest) https() {
 						s.Error(err, true)
 						return
 					}
-					s.Error(errors.New(fmt.Sprintf("%s [ %s ]", clientHandshakeFail, err.Error())), true)
+					s.Error(errors.New(fmt.Sprintf("%s [ %s ] %s {%s}", clientHandshakeFail, err.Error(), serverName, tlsConn.LastRecordError())), true)
 					return
 				}
 				_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
@@ -1899,10 +1919,11 @@ var divert ProcessDrv.Dev //使用的驱动
 type Sunny struct {
 	disableTCP            bool              //禁止TCP连接
 	disableUDP            bool              //禁止TCP连接
-	certificates          []byte            //CA证书原始数据
-	rootCa                *x509.Certificate //中间件CA证书
-	rootKey               *rsa.PrivateKey   // 证书私钥
-	initCertOK            bool              // 是否已经初始化证书
+	certificates          []byte              //CA证书原始数据
+	rootCa                *x509.Certificate   //中间件CA证书（叶子证书的第一签发者）
+	rootKey               crypto.Signer       // 证书私钥(支持 RSA/EC/Ed25519)
+	rootChain             []*x509.Certificate // CA 完整证书链（握手时随叶子证书下发给客户端）
+	initCertOK            bool                // 是否已经初始化证书
 	port                  uint16            //启动的端口号
 	Error                 error             //错误信息
 	tcpSocket             *net.Listener     //TcpSocket服务器
@@ -2182,32 +2203,38 @@ func (s *Sunny) SetCert(ManagerContext int) *Sunny {
 	}
 	var err error
 	s.initCertOK = false
-	p, _ := pem.Decode([]byte(Manager.ExportCA()))
 	s.certificates = nil
-	s.rootCa, err = x509.ParseCertificate(p.Bytes)
-	if err != nil {
-		s.Error = err
-		return s
-	}
-	s.certificates = []byte(Manager.ExportCA())
-	p1, _ := pem.Decode([]byte(Manager.ExportKEY()))
-	if p1 == nil {
-		s.Error = errors.New("Key证书解析失败 ")
-		return s
-	}
-	s.rootKey, err = x509.ParsePKCS1PrivateKey(p1.Bytes)
-	if err != nil {
-		k, e := x509.ParsePKCS8PrivateKey(p1.Bytes)
+	// 解析 CA 完整链：第一张作为叶子签发者，全部保存用于握手下发
+	caPEM := []byte(Manager.ExportCA())
+	var chain []*x509.Certificate
+	for {
+		var block *pem.Block
+		block, caPEM = pem.Decode(caPEM)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cc, e := x509.ParseCertificate(block.Bytes)
 		if e != nil {
-			s.Error = errors.New(err.Error() + " or " + e.Error())
+			s.Error = e
 			return s
 		}
-		kk := k.(*rsa.PrivateKey)
-		if kk == nil {
-			s.Error = err
-			return s
-		}
-		s.rootKey = kk
+		chain = append(chain, cc)
+	}
+	if len(chain) == 0 {
+		s.Error = errors.New("CA证书解析失败 ")
+		return s
+	}
+	s.rootCa = chain[0]
+	s.rootChain = chain
+	s.certificates = []byte(Manager.ExportCA())
+	// 支持 PKCS#1(RSA)、SEC1(EC)、PKCS#8(RSA/EC/Ed25519) 根私钥
+	s.rootKey, err = Certificate.ParsePrivateKeyPEM([]byte(Manager.ExportKEY()))
+	if err != nil {
+		s.Error = errors.New("Key证书解析失败 " + err.Error())
+		return s
 	}
 	s.initCertOK = true
 	return s

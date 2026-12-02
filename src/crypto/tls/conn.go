@@ -96,6 +96,11 @@ type Conn struct {
 	// clientProtocol is the negotiated ALPN protocol.
 	clientProtocol string
 
+	// lastRecordErr 记录最近一次记录层解密失败的现场信息，便于定位异常客户端
+	lastRecordErr string
+	// handshakeCertificate 保存最近一次服务端握手选中的叶证书 DER 副本，不包含私钥。
+	handshakeCertificate atomic.Value
+
 	utls utlsConnExtraFields // [UTLS] used for extensive things such as ALPS, PSK, etc
 
 	// input/output
@@ -662,7 +667,9 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		expectedVers = VersionTLS12
 	}
 	n := int(hdr[3])<<8 | int(hdr[4])
-	if c.haveVers && vers != expectedVers {
+	// 记录层版本不参与解密（AAD/MAC 使用收到的原始头），实际版本以握手协商为准，
+	// 因此只拒绝明显不是 TLS 的值，避免拒绝沿用旧版本字节的客户端
+	if c.haveVers && vers>>8 != 3 {
 		c.sendAlert(alertProtocolVersion)
 		msg := fmt.Sprintf("received record with version %x when expecting version %x", vers, expectedVers)
 		return c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
@@ -681,6 +688,23 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		msg := fmt.Sprintf("oversized record received with length %d", n)
 		return c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
 	}
+	// TLS1.3 装好密钥后，加密记录的外层类型固定为 0x17，出现 0x15 只能是
+	// 对端在派生握手密钥前发出的明文 alert，按远端错误上报而不是当解密失败
+	if c.vers == VersionTLS13 && c.in.cipher != nil && typ == recordTypeAlert && n == 2 {
+		if err := c.readFromUntil(c.conn, recordHeaderLen+n); err != nil {
+			if e, ok := err.(net.Error); !ok || !e.Temporary() {
+				c.in.setErrorLocked(err)
+			}
+			return err
+		}
+		record := c.rawInput.Next(recordHeaderLen + n)
+		level, desc := record[recordHeaderLen], record[recordHeaderLen+1]
+		c.lastRecordErr = fmt.Sprintf("remote plaintext alert level=%d desc=%s(%d)", level, alert(desc), desc)
+		if alert(desc) == alertCloseNotify {
+			return c.in.setErrorLocked(io.EOF)
+		}
+		return c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(desc)})
+	}
 	if err := c.readFromUntil(c.conn, recordHeaderLen+n); err != nil {
 		if e, ok := err.(net.Error); !ok || !e.Temporary() {
 			c.in.setErrorLocked(err)
@@ -692,6 +716,9 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 	record := c.rawInput.Next(recordHeaderLen + n)
 	data, typ, err := c.in.decrypt(record)
 	if err != nil {
+		// 记录层解密失败说明双方密钥或记录边界不一致，保留现场信息
+		c.lastRecordErr = fmt.Sprintf("tls=%s suite=%04x rectype=%02x hdr=%x len=%d cipher=%v handshakeDone=%v seq=%x isClient=%v",
+			VersionName(c.vers), c.cipherSuite, typ, hdr, n, c.in.cipher != nil, handshakeComplete, c.in.seq, c.isClient)
 		return c.in.setErrorLocked(c.sendAlert(err.(alert)))
 	}
 	if len(data) > maxPlaintext {
@@ -1449,6 +1476,35 @@ func (c *Conn) Close() error {
 }
 
 var errEarlyCloseWrite = errors.New("tls: CloseWrite called before handshake complete")
+
+// LastRecordError 返回最近一次记录层解密失败的现场信息，无失败时为空
+func (c *Conn) LastRecordError() string {
+	return c.lastRecordErr
+}
+
+// HandshakeCertificate 返回最近一次服务端握手选中的本地叶证书，握手失败后仍可读取。
+// 尚未选择证书时返回 nil, nil；每次解析独立副本，调用方修改不会影响连接。
+// 选中不代表客户端已收到或信任该证书，也不代表握手已完成。
+func (c *Conn) HandshakeCertificate() (*x509.Certificate, error) {
+	value := c.handshakeCertificate.Load()
+	if value == nil {
+		return nil, nil
+	}
+	der := value.([]byte)
+	if len(der) == 0 {
+		return nil, nil
+	}
+	return x509.ParseCertificate(append([]byte(nil), der...))
+}
+
+// recordHandshakeCertificate 在实际选证书后保存快照，兼容分段握手及并发诊断读取。
+func (c *Conn) recordHandshakeCertificate(certificate *Certificate) {
+	var der []byte
+	if certificate != nil && len(certificate.Certificate) > 0 {
+		der = append([]byte(nil), certificate.Certificate[0]...)
+	}
+	c.handshakeCertificate.Store(der)
+}
 
 // CloseWrite shuts down the writing side of the connection. It should only be
 // called once the handshake has completed and does not call CloseWrite on the

@@ -1,8 +1,8 @@
 package SunnyNet
 
 import (
+	"crypto"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/qtgolang/SunnyNet/src/Certificate"
 	"github.com/qtgolang/SunnyNet/src/HttpCertificate"
 	"github.com/qtgolang/SunnyNet/src/SunnyProxy"
 	"github.com/qtgolang/SunnyNet/src/crypto/tls"
@@ -420,14 +421,33 @@ func (c *Cache) setConnDeadline(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
 }
 
-func (c *Cache) whoisCache(Entry *entry, serverName, host string, parent *x509.Certificate, priv *rsa.PrivateKey) (*tls.Certificate, []string, time.Time, error) {
+func (c *Cache) whoisCache(Entry *entry, serverName, host string, parent *x509.Certificate, priv crypto.Signer) (*tls.Certificate, []string, time.Time, error) {
 	cc, d, n := c.createLocalCert(Entry, serverName, host, parent, priv)
 	if cc != nil {
 		return cc, d, n, nil
 	}
 	return nil, nil, n, _GetIpCertError
 }
-func (c *Cache) createLocalCert(e *entry, serverName, host string, parent *x509.Certificate, priv *rsa.PrivateKey) (*tls.Certificate, []string, time.Time) {
+// withChain 把 CA 完整链追加到叶子证书之后，保证客户端能构建到系统信任根的完整链。
+// 叶子证书由 rootChain[0] 签发，因此 rootChain[0..n] 都需要随握手下发。
+func (c *Cache) withChain(cert *tls.Certificate) *tls.Certificate {
+	if cert == nil || c.sunny == nil || len(c.sunny.rootChain) == 0 {
+		return cert
+	}
+	seen := make(map[string]bool, len(cert.Certificate))
+	for _, der := range cert.Certificate {
+		seen[string(der)] = true
+	}
+	for _, cc := range c.sunny.rootChain {
+		if seen[string(cc.Raw)] {
+			continue
+		}
+		cert.Certificate = append(cert.Certificate, cc.Raw)
+	}
+	return cert
+}
+
+func (c *Cache) createLocalCert(e *entry, serverName, host string, parent *x509.Certificate, priv crypto.Signer) (*tls.Certificate, []string, time.Time) {
 	hasSNI := serverName != "" && serverName != "null"
 	if e != nil && e.netCert != nil {
 		mHost := host
@@ -443,7 +463,7 @@ func (c *Cache) createLocalCert(e *entry, serverName, host string, parent *x509.
 				for _, ip := range e.netCert.IPAddresses {
 					DNSNames = append(DNSNames, ip.String())
 				}
-				return &cert, DNSNames, e.netCert.NotAfter
+				return c.withChain(&cert), DNSNames, e.netCert.NotAfter
 			}
 		}
 	}
@@ -475,10 +495,10 @@ func (c *Cache) createLocalCert(e *entry, serverName, host string, parent *x509.
 	if err != nil {
 		return nil, nil, time.Time{}
 	}
-	return &cert, dns, not
+	return c.withChain(&cert), dns, not
 }
 
-func (c *Cache) tryCreateNetCert(e *entry, host string, parent *x509.Certificate, priv *rsa.PrivateKey) (*tls.Certificate, []string, time.Time) {
+func (c *Cache) tryCreateNetCert(e *entry, host string, parent *x509.Certificate, priv crypto.Signer) (*tls.Certificate, []string, time.Time) {
 	cert, DNSNames, not, _ := c.createNetCert(e, host, parent, priv)
 	if cert == nil {
 		return nil, nil, time.Time{}
@@ -486,7 +506,7 @@ func (c *Cache) tryCreateNetCert(e *entry, host string, parent *x509.Certificate
 	return cert, DNSNames, not
 }
 
-func (c *Cache) createNetCert(Entry *entry, host string, parent *x509.Certificate, priv *rsa.PrivateKey) (*tls.Certificate, []string, time.Time, error) {
+func (c *Cache) createNetCert(Entry *entry, host string, parent *x509.Certificate, priv crypto.Signer) (*tls.Certificate, []string, time.Time, error) {
 	mHost, _, err := public.SplitHostPort(host)
 	if err != nil {
 		return nil, nil, time.Time{}, err
@@ -520,7 +540,7 @@ func (c *Cache) createNetCert(Entry *entry, host string, parent *x509.Certificat
 		for _, v := range rr.IPAddresses {
 			DNSNames = append(DNSNames, v.String())
 		}
-		return &certificate, DNSNames, not, nil
+		return c.withChain(&certificate), DNSNames, not, nil
 	}
 	return nil, nil, time.Time{}, _ParseIPError
 }
@@ -559,7 +579,7 @@ func (c *Cache) getIpAddressHost(ipAddress string) (*x509.Certificate, error) {
 	return x, err
 }
 
-func generatePem(template *x509.Certificate, host string, parent *x509.Certificate, priv *rsa.PrivateKey) ([]byte, []byte, error) {
+func generatePem(template *x509.Certificate, host string, parent *x509.Certificate, priv crypto.Signer) ([]byte, []byte, error) {
 	mHost, _, err := net.SplitHostPort(host)
 	if err != nil {
 		mHost = host
@@ -597,19 +617,20 @@ func generatePem(template *x509.Certificate, host string, parent *x509.Certifica
 	} else {
 		template1.DNSNames = append(template1.DNSNames, mHost)
 	}
-	cer, err := x509.CreateCertificate(rand.Reader, &template1, parent, &priv.PublicKey, priv)
+	cer, err := x509.CreateCertificate(rand.Reader, &template1, parent, priv.Public(), priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyPem, err := Certificate.MarshalPrivateKeyPEM(priv)
 	if err != nil {
 		return nil, nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{ // 证书
-			Type:  "CERTIFICATE",
-			Bytes: cer,
-		}), pem.EncodeToMemory(&pem.Block{ // 私钥
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(priv),
-		}), err
+		Type:  "CERTIFICATE",
+		Bytes: cer,
+	}), keyPem, nil
 }
-func generatePemTemp(mHost string, parent *x509.Certificate, priv *rsa.PrivateKey) ([]byte, []byte, []string, time.Time, error) {
+func generatePemTemp(mHost string, parent *x509.Certificate, priv crypto.Signer) ([]byte, []byte, []string, time.Time, error) {
 	serialNumber, _ := rand.Int(rand.Reader, public.MaxBig)
 	not := time.Now().AddDate(0, 0, 365)
 	template := x509.Certificate{
@@ -636,17 +657,18 @@ func generatePemTemp(mHost string, parent *x509.Certificate, priv *rsa.PrivateKe
 	}
 
 	DNSNames := template.DNSNames
-	cer, err := x509.CreateCertificate(rand.Reader, &template, parent, &priv.PublicKey, priv)
+	cer, err := x509.CreateCertificate(rand.Reader, &template, parent, priv.Public(), priv)
+	if err != nil {
+		return nil, nil, nil, not, err
+	}
+	keyPem, err := Certificate.MarshalPrivateKeyPEM(priv)
 	if err != nil {
 		return nil, nil, nil, not, err
 	}
 	return pem.EncodeToMemory(&pem.Block{ // 证书
-			Type:  "CERTIFICATE",
-			Bytes: cer,
-		}), pem.EncodeToMemory(&pem.Block{ // 私钥
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(priv),
-		}), DNSNames, not, err
+		Type:  "CERTIFICATE",
+		Bytes: cer,
+	}), keyPem, DNSNames, not, nil
 }
 
 var _GetIpCertError = fmt.Errorf("no success Get Certificate")

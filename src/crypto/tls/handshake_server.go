@@ -263,6 +263,7 @@ Curves:
 		}
 		return err
 	}
+	c.recordHandshakeCertificate(hs.cert)
 	if hs.clientHello.scts {
 		hs.hello.scts = hs.cert.SignedCertificateTimestamps
 	}

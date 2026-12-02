@@ -2,6 +2,8 @@ package Certificate
 
 import "C"
 import (
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -75,18 +77,8 @@ func (c *CertManager) setCert(obj any, obj2 ...any) bool {
 	isCert := func(o []byte) bool {
 		block, _ := pem.Decode(o)
 		if block != nil {
-			private, e := x509.ParsePKCS1PrivateKey(block.Bytes)
-			if e != nil {
-				privateKey1, er := x509.ParsePKCS8PrivateKey(block.Bytes)
-				if er != nil {
-					return false
-				}
-				private, _ = privateKey1.(*rsa.PrivateKey)
-			}
-			if private == nil {
-				return false
-			}
-			return true
+			_, e := ParsePrivateKeyDER(block.Bytes)
+			return e == nil
 		}
 		return false
 	}
@@ -314,7 +306,7 @@ func (c *CertManager) AddClientAuth(val int) bool {
 	return true
 }
 
-func generatePem(host string, rootCa *x509.Certificate, rootKey *rsa.PrivateKey) ([]byte, []byte, error) {
+func generatePem(host string, rootCa *x509.Certificate, rootKey crypto.Signer) ([]byte, []byte, error) {
 	serialNumber, _ := rand.Int(rand.Reader, public.MaxBig) //返回在 [0, max) 区间均匀随机分布的一个随机值
 	template := x509.Certificate{
 		SerialNumber: serialNumber, // SerialNumber 是 CA 颁布的唯一序列号，在此使用一个大随机数来代表它
@@ -334,40 +326,75 @@ func generatePem(host string, rootCa *x509.Certificate, rootKey *rsa.PrivateKey)
 		template.DNSNames = []string{host}
 	}
 
-	priKey := rootKey
-
-	cer, err := x509.CreateCertificate(rand.Reader, &template, rootCa, &priKey.PublicKey, rootKey)
+	cer, err := x509.CreateCertificate(rand.Reader, &template, rootCa, rootKey.Public(), rootKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyPem, err := MarshalPrivateKeyPEM(rootKey)
 	if err != nil {
 		return nil, nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{ // 证书
-			Type:  "CERTIFICATE",
-			Bytes: cer,
-		}), pem.EncodeToMemory(&pem.Block{ // 私钥
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(priKey),
-		}), err
+		Type:  "CERTIFICATE",
+		Bytes: cer,
+	}), keyPem, nil
 }
 
-// 加载根Private Key
-func loadRootKey(Key []byte) (*rsa.PrivateKey, error) {
-	p, _ := pem.Decode(Key)
+// ParsePrivateKeyDER 解析 DER 格式私钥，支持 PKCS#1(RSA)、SEC1(EC)、PKCS#8(RSA/EC/Ed25519)
+func ParsePrivateKeyDER(der []byte) (crypto.Signer, error) {
+	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParseECPrivateKey(der); err == nil {
+		return k, nil
+	}
+	k, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		return nil, err
+	}
+	signer, ok := k.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("unsupported private key type %T", k)
+	}
+	return signer, nil
+}
+
+// ParsePrivateKeyPEM 解析 PEM 格式私钥，支持 RSA / EC / Ed25519
+func ParsePrivateKeyPEM(key []byte) (crypto.Signer, error) {
+	p, _ := pem.Decode(key)
 	if p == nil {
 		return nil, errors.New("parse Key Fail ")
 	}
-	rootKey, err := x509.ParsePKCS1PrivateKey(p.Bytes)
+	signer, err := ParsePrivateKeyDER(p.Bytes)
 	if err != nil {
-		k, e := x509.ParsePKCS8PrivateKey(p.Bytes)
-		if e != nil {
-			return nil, errors.New(err.Error() + " or " + e.Error())
-		}
-		kk := k.(*rsa.PrivateKey)
-		if kk == nil {
+		return nil, errors.New(err.Error() + " (请使用 RSA PKCS#1、EC SEC1 或 PKCS#8 格式私钥)")
+	}
+	return signer, nil
+}
+
+// MarshalPrivateKeyPEM 按私钥类型编码为 PEM：RSA→PKCS#1，EC→SEC1，其他(含 Ed25519)→PKCS#8
+func MarshalPrivateKeyPEM(key crypto.Signer) ([]byte, error) {
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), nil
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
 			return nil, err
 		}
-		rootKey = kk
+		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+	default:
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return nil, err
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
 	}
-	return rootKey, nil
+}
+
+// 加载根Private Key
+func loadRootKey(Key []byte) (crypto.Signer, error) {
+	return ParsePrivateKeyPEM(Key)
 }
 
 func (c *CertManager) GetCommonName() string {
@@ -453,20 +480,10 @@ func CertToP12(certBuf, keyBuf, Pwd string) (p12Cert []byte, err error) {
 		return
 	}
 
-	keyBlock, _ := pem.Decode([]byte(keyBuf))
-	priKey, err := x509.ParsePKCS1PrivateKey(keyBlock.Bytes)
+	priKey, err := ParsePrivateKeyPEM([]byte(keyBuf))
 	if err != nil {
-		k, e := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-		if e != nil {
-			err = fmt.Errorf("证书密钥解析key异常, Error : %v", err)
-			return
-		}
-		kk := k.(*rsa.PrivateKey)
-		if kk == nil {
-			err = fmt.Errorf("证书密钥解析key异常, Error : %v", err)
-			return
-		}
-		priKey = kk
+		err = fmt.Errorf("证书密钥解析key异常, Error : %v", err)
+		return
 	}
 
 	pfx, err := pkcs.Encode(rand.Reader, priKey, crt, nil, Pwd)
@@ -495,23 +512,11 @@ func (c *CertManager) ExportPub() string {
 	if k == public.NULL {
 		return public.NULL
 	}
-	p, _ := pem.Decode([]byte(k))
-	if p == nil {
+	Key, err := ParsePrivateKeyPEM([]byte(k))
+	if err != nil {
 		return public.NULL
 	}
-	Key, err := x509.ParsePKCS1PrivateKey(p.Bytes)
-	if err != nil {
-		kc, e := x509.ParsePKCS8PrivateKey(p.Bytes)
-		if e != nil {
-			return public.NULL
-		}
-		kk := kc.(*rsa.PrivateKey)
-		if kk == nil {
-			return public.NULL
-		}
-		Key = kk
-	}
-	pubs, err := x509.MarshalPKIXPublicKey(&Key.PublicKey)
+	pubs, err := x509.MarshalPKIXPublicKey(Key.Public())
 	if err != nil {
 		return public.NULL
 	}

@@ -8,6 +8,7 @@ import (
 	"github.com/qtgolang/SunnyNet/src/http/http2"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type Transport struct {
 	config           *tls.Config
 	Profile          ClientProfile
 	conn             net.Conn
+	connLock         sync.Mutex
 	fidCount         int
 	Timeout          time.Duration
 }
@@ -109,9 +111,14 @@ func (rt *Transport) buildHttp1Transport() *http.Transport {
 	return t
 }
 func (rt *Transport) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+	rt.connLock.Lock()
 	if rt.conn != nil {
-		return rt.conn, nil
+		conn := rt.conn
+		rt.conn = nil // 同一 TLS 连接只能交付一个使用者，重复交付会造成并发读写
+		rt.connLock.Unlock()
+		return conn, nil
 	}
+	rt.connLock.Unlock()
 	rawConn, err := rt.dial(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -130,7 +137,9 @@ func (rt *Transport) dialTLS(ctx context.Context, network, addr string) (net.Con
 		rt.cachedTransports = rt.buildHttp1Transport()
 	}
 	conn.SetWriteDeadline(time.Now().Add(rt.Timeout))
+	rt.connLock.Lock()
 	rt.conn = conn
+	rt.connLock.Unlock()
 	return conn, nil
 }
 

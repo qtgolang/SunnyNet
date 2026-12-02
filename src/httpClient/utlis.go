@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/qtgolang/SunnyNet/src/SunnyProxy"
@@ -164,47 +163,12 @@ func setServerIPTag(req *http.Request, dialAddr string) {
 	}
 }
 
-// 监控MConn断开并清理资源(保持原逻辑)
+// watchClientConn 客户端连接断开监控。
+// MConn 与 HTTP 服务端共用同一条连接，这里的 Read 会与请求读取并发执行，
+// 既会吞掉请求体字节，也会打乱 TLS 记录序列(报 local error: tls: bad record MAC)，
+// 因此不再主动读取，客户端断开由服务端读写错误自行感知。
 func watchClientConn(req *http.Request, client *clientPart, MConn net.Conn) func() {
-	if MConn == nil {
-		return func() {}
-	}
-	ticker := time.NewTicker(3 * time.Second)
-	stop := make(chan struct{}) // 退出信号
-	var mu sync.WaitGroup
-	mu.Add(1) // 提前加 1，确保 Done() 被执行
-	Cancel := req.WithCancel()
-
-	go func() {
-		defer mu.Done()
-		ms := make([]byte, 1)
-		for {
-			select {
-			case <-ticker.C:
-				_ = MConn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
-				_, er := MConn.Read(ms)
-				if er != nil {
-					if strings.Contains(er.Error(), "close") {
-						if client.Conn != nil {
-							Conn := client.Conn
-							_ = Conn.Close()
-						} else {
-							Cancel()
-						}
-					}
-				}
-			case <-stop: // 监听退出信号
-				return
-			}
-		}
-	}()
-
-	return func() {
-		ticker.Stop()
-		close(stop)
-		mu.Wait()
-		_ = MConn.SetDeadline(time.Time{})
-	}
+	return func() {}
 }
 
 // 构建do的closeFn(保持原逻辑)

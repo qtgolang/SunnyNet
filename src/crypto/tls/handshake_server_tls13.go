@@ -460,6 +460,7 @@ func (hs *serverHandshakeStateTLS13) pickCertificate() error {
 		return err
 	}
 	hs.cert = certificate
+	c.recordHandshakeCertificate(hs.cert)
 
 	return nil
 }

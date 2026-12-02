@@ -29,7 +29,8 @@ func AddP12Certificate(privateKeyName, privatePassword string) (*tls.Certificate
 		if strings.Index(b.Type, "PRIVATE") != -1 {
 			PRIVATE = string(pem.EncodeToMemory(b))
 		} else if strings.Index(b.Type, "CERTIFICATE") != -1 {
-			Certificates = string(pem.EncodeToMemory(b))
+			// 追加全部证书（第一张为叶子签发者，后续为中间证书），保证完整链可下发
+			Certificates += string(pem.EncodeToMemory(b))
 		}
 		pemData = append(pemData, pem.EncodeToMemory(b)...)
 	}
